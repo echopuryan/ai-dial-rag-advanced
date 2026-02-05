@@ -29,27 +29,49 @@ class TextProcessor:
             password=self.db_config['password']
         )
 
-    #TODO:
-    # provide method `process_text_file` that will:
-    #   - apply file name, chunk size, overlap, dimensions and bool of the table should be truncated
-    #   - truncate table with vectors if needed
-    #   - load content from file and generate chunks (in `utils.text` present `chunk_text` that will help do that)
-    #   - generate embeddings from chunks
-    #   - save (insert) embeddings and chunks to DB
-    #       hint 1: embeddings should be saved as string list
-    #       hint 2: embeddings string list should be casted to vector ({embeddings}::vector)
+    def process_text_file(self, file_path: str, chunk_size: int, overlap: int, dimensions: int, truncate_table: bool):
+        with self._get_connection() as conn:
+            with conn.cursor() as cursor:
+                if truncate_table:
+                    cursor.execute("TRUNCATE TABLE vectors")
+
+                with open(file_path, "r", encoding="utf-8") as file:
+                    content = file.read()
+
+                chunks = chunk_text(content, chunk_size, overlap)
+                embeddings = self.embeddings_client.get_embeddings(chunks, dimensions)
+
+                records = []
+                for text, embedding in zip(chunks, embeddings):
+                    embedding_str = "[" + ",".join(map(str, embedding)) + "]"
+                    records.append((text, embedding_str))
+
+                cursor.executemany(
+                    "INSERT INTO vectors (text, embedding) VALUES (%s, %s::vector)",
+                    records,
+                )
+                conn.commit()
+        
 
 
+    def search(self, query: str, search_mode: SearchMode, top_k: int, min_score: float, dimensions: int) -> list[dict]:
+        """Search for relevant documents based on the query and search mode"""
+        query_embedding = self.embeddings_client.get_embeddings([query])[0]
 
+        distance_operator = "<->" if search_mode == SearchMode.EUCLIDIAN_DISTANCE else "<=>"
+        distance_threshold = min_score
 
-    #TODO:
-    # provide method `search` that will:
-    #   - apply search mode, user request, top k for search, min score threshold and dimensions
-    #   - generate embeddings from user request
-    #   - search in DB relevant context
-    #     hint 1: to search it in DB you need to create just regular select query
-    #     hint 2: Euclidean distance `<->`, Cosine distance `<=>`
-    #     hint 3: You need to extract `text` from `vectors` table
-    #     hint 4: You need to filter distance in WHERE clause
-    #     hint 5: To get top k use `limit`
+        with self._get_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+                sql_query = f"""
+                    SELECT text, embedding {distance_operator} %s::vector AS distance
+                    FROM vectors
+                    WHERE embedding {distance_operator} %s::vector <= %s
+                    ORDER BY distance
+                    LIMIT %s
+                """
+                embedding_str = "[" + ",".join(map(str, query_embedding)) + "]"
+                cursor.execute(sql_query, (embedding_str, embedding_str, distance_threshold, top_k))
+                results = cursor.fetchall()
+                return results
 
